@@ -1,0 +1,462 @@
+// この提出コードの再現方法は以下に記載しています。
+// https://github.com/thun-c/intro-heuristics-nn-solution
+
+#pragma GCC optimize("O3,unroll-loops")
+#pragma GCC target("avx2,bmi,bmi2,lzcnt,popcnt")
+#include <bits/stdc++.h>
+#include <unistd.h>
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#include <torch/csrc/inductor/aoti_package/model_package_loader.h>
+#include <torch/torch.h>
+#pragma GCC diagnostic pop
+using namespace std;
+
+constexpr int D = 365;                    // 日数
+constexpr int CN = 26;                    // コンテストの種類数
+constexpr int HIDDEN_STATE_SIZE = 32;     // ニューラルネットワークの隠れ状態の要素数
+constexpr int BEAM_WIDTH = 104;           // ビームに残す状態数
+constexpr float UNUSED_BEAM_SCORE = -1000.0f; // 未使用ビームに設定する十分小さい値
+
+// 学習済みAOTIモデルを1ファイルの提出コードに埋め込むための処理
+namespace EmbeddedModels
+{
+constexpr size_t ENCODER_PACKAGE_SIZE = {{ENCODER_PACKAGE_SIZE}}; // encoder.pt2のバイト数
+constexpr size_t DECODER_PACKAGE_SIZE = {{DECODER_PACKAGE_SIZE}}; // decoder.pt2のバイト数
+constexpr size_t MODEL_PACKAGES_SIZE =
+    ENCODER_PACKAGE_SIZE + DECODER_PACKAGE_SIZE;
+constexpr size_t COMPRESSED_DATA_SIZE = {{COMPRESSED_DATA_SIZE}}; // 展開前データ用の確保容量
+constexpr int ENCODED_CHAR_MIN = 33;             // 印字可能文字の先頭
+constexpr int ENCODED_CHAR_MAX = 126;            // 印字可能文字の末尾
+constexpr int ENCODING_BASE = 94;                // 使用する文字の種類数
+constexpr int LOW_13_BITS_MASK = 8191;            // 可変長復号で参照する下位13bit
+constexpr int THIRTEEN_BIT_THRESHOLD = 643;       // 13bit符号を選ぶ境界値
+constexpr int SHORT_CODE_BITS = 13;
+constexpr int LONG_CODE_BITS = 14;
+
+// 2個のAOTIモデルを連結・圧縮し、印字可能文字で表したデータ
+constexpr char EMBEDDED_MODEL_DATA[] = R"AOTIDATA({{EMBEDDED_MODEL_DATA}})AOTIDATA";
+struct ModelPackagePaths
+{
+    std::string encoder_;
+    std::string decoder_;
+};
+
+// 印字可能文字に変換して埋め込んだxzデータを元のバイト列に戻す
+vector<uint8_t> decodeEmbeddedData(const string_view encoded_data)
+{
+    vector<uint8_t> decoded_data;
+    decoded_data.reserve(COMPRESSED_DATA_SIZE);
+    int64_t code = -1;
+    uint64_t bit_buffer = 0;
+    int bit_count = 0;
+    for (const unsigned char ch : encoded_data)
+    {
+        if (ch < ENCODED_CHAR_MIN || ch > ENCODED_CHAR_MAX)
+            continue;
+        const int digit = ch - ENCODED_CHAR_MIN;
+        if (code < 0)
+        {
+            code = digit;
+        }
+        else
+        {
+            code += digit * ENCODING_BASE;
+            bit_buffer |= uint64_t(code) << bit_count;
+            bit_count +=
+                ((code & LOW_13_BITS_MASK) > THIRTEEN_BIT_THRESHOLD)
+                    ? SHORT_CODE_BITS
+                    : LONG_CODE_BITS;
+            while (bit_count >= CHAR_BIT)
+            {
+                decoded_data.emplace_back(
+                    bit_buffer & numeric_limits<uint8_t>::max());
+                bit_buffer >>= CHAR_BIT;
+                bit_count -= CHAR_BIT;
+            }
+            code = -1;
+        }
+    }
+    if (code >= 0)
+    {
+        decoded_data.emplace_back(
+            (bit_buffer | (uint64_t(code) << bit_count)) &
+            numeric_limits<uint8_t>::max());
+    }
+    return decoded_data;
+}
+
+void writeBinaryFile(
+    const filesystem::path& path,
+    const uint8_t* data,
+    const size_t size)
+{
+    ofstream file(path, ios::binary);
+    file.write((const char*)data, size);
+}
+
+vector<uint8_t> readBinaryFile(const filesystem::path& path)
+{
+    ifstream file(path, ios::binary);
+    return {istreambuf_iterator<char>(file), {}};
+}
+
+// 埋め込みデータから、AOTIローダーが読める2個の一時ファイルを作る
+const ModelPackagePaths& getModelPackagePaths()
+{
+    static ModelPackagePaths paths = []
+    {
+        filesystem::path directory = "/tmp";
+        if (::access(directory.c_str(), W_OK))
+        {
+            directory = filesystem::current_path();
+        }
+        directory /=
+            "embedded_models_" + to_string((int64_t)::getpid());
+        filesystem::create_directories(directory);
+        auto compressed_path = directory / "models.xz";
+        auto combined_path = directory / "models.bin";
+        auto encoder_path = directory / "encoder.pt2";
+        auto decoder_path = directory / "decoder.pt2";
+
+        auto compressed_data = decodeEmbeddedData(EMBEDDED_MODEL_DATA);
+        writeBinaryFile(
+            compressed_path,
+            compressed_data.data(),
+            compressed_data.size());
+        if (system(("xz -dc " + compressed_path.string() + " > " +
+                    combined_path.string()).c_str()))
+        {
+            std::_Exit(1);
+        }
+
+        auto model_packages = readBinaryFile(combined_path);
+        if (model_packages.size() != MODEL_PACKAGES_SIZE)
+        {
+            std::_Exit(1);
+        }
+        writeBinaryFile(
+            encoder_path,
+            model_packages.data(),
+            ENCODER_PACKAGE_SIZE);
+        writeBinaryFile(
+            decoder_path,
+            model_packages.data() + ENCODER_PACKAGE_SIZE,
+            DECODER_PACKAGE_SIZE);
+        filesystem::remove(compressed_path);
+        filesystem::remove(combined_path);
+        return ModelPackagePaths{
+            encoder_path.string(), decoder_path.string()};
+    }();
+    return paths;
+}
+} // namespace EmbeddedModels
+
+int c[CN];     // コンテストの満足度の下がりやすさ
+int s[D][CN];  // ある日付にコンテストを開催したときの満足度の増加量
+
+void input()
+{
+    int tmp;
+    cin >> tmp; // Dは固定値なので読み飛ばす
+    assert(tmp == D);
+    for (int i = 0; i < CN; i++) cin >> c[i];
+    for (int day = 0; day < D; day++)
+        for (int contest = 0; contest < CN; contest++)
+            cin >> s[day][contest];
+}
+
+// n日分の減少量をまとめて計算するための組数 n * (n - 1) / 2
+inline int countDayPairs(const int n)
+{
+    return n * (n - 1) / 2;
+}
+
+// 全日程を決めた後の同点判定に使う、問題本来のスコアを計算する
+int computeRawScore(const vector<int>& actions)
+{
+    assert((int)actions.size() == D);
+    int score = 0;
+    array<int, CN> last_days{};
+    for (int day = 0; day < D; day++)
+    {
+        const int contest = actions[day];
+        score -= c[contest] *
+                 countDayPairs(day + 1 - last_days[contest]);
+        score += s[day][contest];
+        last_days[contest] = day + 1;
+    }
+    for (int contest = 0; contest < CN; contest++)
+        score -= c[contest] * countDayPairs(D + 1 - last_days[contest]);
+    return score;
+}
+
+// encoderとdecoderを使い、ビーム全体をまとめて推論する
+class SearchContext
+{
+public:
+    c10::InferenceMode inference_mode_;
+    torch::inductor::AOTIModelPackageLoader encoder_loader_;
+    torch::inductor::AOTIModelPackageLoader decoder_loader_;
+    at::Tensor encoded_features_;              // 問題入力をencoderで変換した特徴量
+    at::Tensor previous_contests_;             // 直前に選んだコンテスト
+    at::Tensor hidden_states_;                 // decoderが引き継ぐ隠れ状態
+    at::Tensor cumulative_log_probabilities_;  // 各状態の累積対数確率
+    array<vector<int>, BEAM_WIDTH> legal_actions_;
+    array<array<int, CN>, BEAM_WIDTH> next_beam_indices_;
+    array<float, BEAM_WIDTH> evaluated_scores_{};
+    int prepared_day_ = -1;
+
+    SearchContext()
+        : encoder_loader_(EmbeddedModels::getModelPackagePaths().encoder_),
+          decoder_loader_(EmbeddedModels::getModelPackagePaths().decoder_)
+    {
+        const auto dtype_i32 = torch::TensorOptions().dtype(torch::kInt32);
+        const auto dtype_f32 = torch::TensorOptions().dtype(torch::kFloat32);
+        int encoder_penalties[CN];
+        copy(begin(c), end(c), begin(encoder_penalties));
+        int transposed_satisfaction[CN][D];
+        for (int contest = 0; contest < CN; contest++)
+            for (int day = 0; day < D; day++)
+                transposed_satisfaction[contest][day] = s[day][contest];
+        int day_indices[D];
+        iota(begin(day_indices), end(day_indices), 0);
+
+        vector<at::Tensor> inputs;
+        inputs.reserve(3);
+        inputs.emplace_back(
+            torch::from_blob(
+                encoder_penalties, {1, CN}, dtype_i32));
+        inputs.emplace_back(
+            torch::from_blob(
+                transposed_satisfaction,
+                {1, CN, D},
+                dtype_i32));
+        inputs.emplace_back(
+            torch::from_blob(day_indices, {1, D}, dtype_i32));
+        // 問題入力に依存する特徴量は探索前に一度だけ計算する
+        auto outputs = encoder_loader_.run(inputs);
+        encoded_features_ =
+            outputs[0].expand({-1, BEAM_WIDTH, -1, -1}).contiguous();
+        previous_contests_ =
+            at::zeros({BEAM_WIDTH, CN}, dtype_i32);
+        hidden_states_ = at::zeros(
+            {BEAM_WIDTH, CN, HIDDEN_STATE_SIZE}, dtype_f32);
+        cumulative_log_probabilities_ =
+            at::full({BEAM_WIDTH}, UNUSED_BEAM_SCORE, dtype_f32);
+        cumulative_log_probabilities_[0] = 0.0f;
+    }
+
+    void prepareDay(const int day)
+    {
+        // 同じ日の各StateからlegalActions()が呼ばれても、推論は一度だけ行う
+        if (prepared_day_ == day)
+        {
+            return;
+        }
+        assert(prepared_day_ + 1 == day);
+        const auto dtype_i32 = torch::TensorOptions().dtype(torch::kInt32);
+        const auto dtype_f32 = torch::TensorOptions().dtype(torch::kFloat32);
+        vector<at::Tensor> inputs;
+        inputs.reserve(3);
+        inputs.emplace_back(at::unsqueeze(encoded_features_[day], 0));
+        inputs.emplace_back(at::unsqueeze(previous_contests_, 0));
+        inputs.emplace_back(hidden_states_.view(
+            {1, BEAM_WIDTH * CN, HIDDEN_STATE_SIZE}));
+        auto outputs = decoder_loader_.run(inputs);
+        at::Tensor logits = at::squeeze(outputs[0], 0).to(dtype_f32);
+        at::Tensor log_probs =
+            torch::nn::functional::log_softmax(
+                logits,
+                torch::nn::functional::LogSoftmaxFuncOptions(1));
+        at::Tensor next_hidden =
+            outputs[1].view(
+                {BEAM_WIDTH, CN, HIDDEN_STATE_SIZE});
+        at::Tensor indices;
+        // 全ての「親状態 × 次のコンテスト」から上位BEAM_WIDTH個を選ぶ
+        tie(cumulative_log_probabilities_, indices) =
+            at::topk((cumulative_log_probabilities_.view({-1, 1}) +
+                      log_probs).view(-1),
+                     BEAM_WIDTH, 0, true, true);
+        at::Tensor beam_indices =
+            at::floor_divide(indices, CN);
+        at::Tensor action_indices =
+            indices - beam_indices * CN;
+
+        const auto* parent_indices_data =
+            beam_indices.data_ptr<int64_t>();
+        const auto* action_indices_data =
+            action_indices.data_ptr<int64_t>();
+        const auto* evaluated_score_data =
+            cumulative_log_probabilities_.data_ptr<float>();
+
+        for (auto& actions : legal_actions_) actions.clear();
+        for (auto& indices_by_action : next_beam_indices_)
+            indices_by_action.fill(-1);
+        // State::advance()から結果を参照できるよう、親状態と操作に対応付ける
+        for (int i = 0; i < BEAM_WIDTH; i++)
+        {
+            hidden_states_[i] = next_hidden[parent_indices_data[i]];
+            const int parent = parent_indices_data[i];
+            const int action = action_indices_data[i];
+            legal_actions_[parent].emplace_back(action);
+            next_beam_indices_[parent][action] = i;
+            evaluated_scores_[i] = evaluated_score_data[i];
+        }
+        previous_contests_ = torch::nn::functional::one_hot(
+            action_indices, CN).to(dtype_i32);
+        prepared_day_ = day;
+    }
+
+    vector<int> legalActions(const int day, const int beam_index)
+    {
+        prepareDay(day);
+        return legal_actions_[beam_index];
+    }
+
+    int nextBeamIndex(const int beam_index, const int action) const
+    {
+        const int next_beam_index = next_beam_indices_[beam_index][action];
+        assert(next_beam_index >= 0);
+        return next_beam_index;
+    }
+
+    float evaluatedScore(const int beam_index) const
+    {
+        return evaluated_scores_[beam_index];
+    }
+};
+
+SearchContext& getSearchContext()
+{
+    // 全てのStateで同じバッチ推論結果を共有する
+    static SearchContext context;
+    return context;
+}
+
+class State
+{
+public:
+    float evaluated_score_;  // 探索上で評価したスコア
+    int day_;                // 日付
+    int beam_index_;         // バッチ内での状態の位置
+    vector<int> actions_;    // 操作の履歴
+
+    State()
+    {
+        evaluated_score_ = 0.0f;
+        day_ = 0;
+        beam_index_ = 0;
+        actions_ = vector<int>();
+    }
+
+    // 終了判定
+    bool isDone() const
+    {
+        return this->day_ == D;
+    }
+
+    // 指定したactionで状態を1手進め、評価する
+    void advance(const int action)
+    {
+        this->beam_index_ = getSearchContext().nextBeamIndex(
+            this->beam_index_, action);
+        this->evaluated_score_ =
+            getSearchContext().evaluatedScore(this->beam_index_);
+        ++this->day_;
+    }
+
+    // 現在の状況で可能な操作を全て取得する
+    vector<int> legalActions() const
+    {
+        return getSearchContext().legalActions(
+            this->day_, this->beam_index_);
+    }
+};
+
+bool operator>(const State& state_1, const State& state_2)
+{
+    // 探索中はモデルの評価値、完了後は問題本来のスコアで比較する
+    if (state_1.isDone())
+    {
+        const int score_1 = computeRawScore(state_1.actions_);
+        const int score_2 = computeRawScore(state_2.actions_);
+        if (score_1 != score_2)
+        {
+            return score_1 > score_2;
+        }
+    }
+    else if (state_1.evaluated_score_ != state_2.evaluated_score_)
+    {
+        return state_1.evaluated_score_ > state_2.evaluated_score_;
+    }
+    return state_1.beam_index_ < state_2.beam_index_;
+}
+
+// ビーム幅を指定してビームサーチで操作列を決定する
+vector<int> beamSearch(
+    const State& state,
+    const int beam_width)
+{
+    vector<State> now_beam; // 構築途中の解を含む状態の一覧を保持
+    State best_state;
+
+    now_beam.emplace_back(state);
+    for (int t = 0;; t++)
+    {
+        // 上位beam_width個の状態から1ステップ進めた状態の一覧
+        vector<State> next_beam;
+        for (const State& now_state : now_beam)
+        {
+            auto legal_actions = now_state.legalActions();
+            for (const auto& action : legal_actions)
+            {
+                State next_state = now_state;
+                next_state.advance(action);
+                next_state.actions_.emplace_back(action);
+                // actionで進めた状態をnext_beamに格納する
+                next_beam.emplace_back(next_state);
+            }
+        }
+        // スコアが大きい順にソート
+        sort(next_beam.begin(), next_beam.end(), greater<State>());
+        // 上位beam_width個の状態を取得する
+        // 数が足りない場合はnext_beam内の全ての状態を取得する
+        next_beam.resize(min(beam_width, (int)next_beam.size()));
+
+        now_beam = next_beam;
+        // 降順ソート済みの0番目は現時点で最も良い解
+        best_state = now_beam[0];
+
+        if (best_state.isDone())
+        {
+            break;
+        }
+    }
+    return best_state.actions_;
+}
+
+// 解を出力する
+void output(const std::vector<int>& actions)
+{
+    for (const auto action : actions)
+    {
+        // コンテストを0-indexedで計算していたため、1-indexedで出力する
+        cout << action + 1 << '\n';
+    }
+    cout << flush;
+}
+
+int main()
+{
+    input();
+    // AtCoderの1コア環境で余計なスレッドを作らない
+    at::set_num_threads(1);
+    State state{};
+
+    auto actions = beamSearch(state, BEAM_WIDTH);
+    output(actions);
+    // AOTIローダーの終了処理を省略する。出力はoutput()でflush済み
+    std::_Exit(0);
+    return 0;
+}

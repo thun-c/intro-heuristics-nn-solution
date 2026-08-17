@@ -1,0 +1,29 @@
+{
+  "format_version": 1,
+  "dataset": {
+    "count": 128,
+    "instance_seed_start": 1000000,
+    "teacher_seeds": [0, 1],
+    "teacher_iterations": 298529882,
+    "workers": 4
+  },
+  "selection": {
+    "count": 128,
+    "instance_seed_start": 10700000
+  },
+  "training": {
+    "seed": 0,
+    "base_seed_word": 2026080603,
+    "epochs": 120,
+    "batch_size": 4,
+    "learning_rate": 0.0003,
+    "weight_decay": 0.0001,
+    "warmup_ratio": 0.026041666666666668,
+    "gradient_clip": 1.0,
+    "candidate_temperature": 5000.0,
+    "candidate_uniform_mass": 0.2,
+    "device": "cuda",
+    "torch_threads": 4,
+    "deterministic": true
+  }
+}

@@ -1,0 +1,21 @@
+# Local environments and experiment outputs
+/.venv/
+/.venv-export/
+/artifacts/
+/data/
+/runs/
+/tools/
+/tools.zip
+!/checkpoints/
+!/checkpoints/final_seed0.pt
+
+# Python and pytest caches, at any directory depth
+__pycache__/
+.pytest_cache/
+*.egg-info/
+*.py[cod]
+.coverage
+htmlcov/
+
+# Rust build output
+target/

@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "intro-heuristics-nn-solution"
+version = "0.1.0"
+description = "Reproducible slow-teacher/fast-student solution for Introduction to Heuristics Contest"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "numpy==2.5.1",
+  "torch==2.8.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest==8.3.5"]
+
+[project.scripts]
+ih-generate = "neural_schedule.generate_dataset:main"
+ih-train = "neural_schedule.train:main"
+ih-evaluate = "neural_schedule.evaluate:main"
+ih-export = "neural_schedule.export_submission:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
